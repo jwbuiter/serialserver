@@ -6,7 +6,9 @@
 #   (The captive portal DNS rule is written by modules/wifi on startup, so it
 #   always matches the hotspot address in the code.)
 # - On systems that still use dhcpcd (Raspberry Pi OS Bullseye and older):
-#   migrates the saved Wi-Fi networks from wpa_supplicant.conf and static IP
+#   migrates the saved Wi-Fi networks from wpa_supplicant.conf plus the
+#   wifi.defaultNetworks from the static config (most preferred, in config
+#   order) and static IP
 #   settings from dhcpcd.conf to NetworkManager, then switches to
 #   NetworkManager (same as raspi-config > Advanced > Network Config).
 #   The switch takes effect after a reboot.
@@ -64,13 +66,15 @@ fi
 echo "Migrating network settings to NetworkManager..."
 mkdir -p "$CONNECTIONS_DIR"
 
-python3 - "$CONNECTIONS_DIR" << 'EOF'
+python3 - "$CONNECTIONS_DIR" "$(cd "$(dirname "$0")" && pwd)" << 'EOF'
+import json
 import os
 import re
 import sys
 import uuid
 
 connections_dir = sys.argv[1]
+app_dir = sys.argv[2]
 WPA_CONF = "/etc/wpa_supplicant/wpa_supplicant.conf"
 DHCPCD_CONF = "/etc/dhcpcd.conf"
 
@@ -149,7 +153,7 @@ for iface, settings in static.items():
                             ("type", "ethernet"), ("interface-name", iface)]),
             ("ethernet", []),
             ipv4_section(settings),
-            ("ipv6", [("method", "auto")]),
+            ("ipv6", [("method", "disabled")]),
         ],
     )
 
@@ -159,6 +163,11 @@ try:
         wpa_text = f.read()
 except FileNotFoundError:
     wpa_text = ""
+
+# Collected first and written below, so every network gets an explicit
+# priority: the default networks from the static config first (in config
+# order), then the other wpa_supplicant networks by their own priority.
+networks = []  # dicts: ssid, hidden, priority, security (None, or ("wpa-psk"|"sae", psk))
 
 for block in re.findall(r"network\s*=\s*\{(.*?)\n\s*\}", wpa_text, re.S):
     fields = {}
@@ -184,12 +193,7 @@ for block in re.findall(r"network\s*=\s*\{(.*?)\n\s*\}", wpa_text, re.S):
         continue
 
     key_mgmt = fields.get("key_mgmt", "WPA-PSK")
-    sections = [
-        ("connection", [("id", esc(ssid)), ("uuid", str(uuid.uuid4())), ("type", "wifi")]
-                       + ([("autoconnect-priority", fields["priority"])] if "priority" in fields else [])),
-        ("wifi", [("mode", "infrastructure"), ("ssid", esc(ssid))]
-                 + ([("hidden", "true")] if fields.get("scan_ssid") == "1" else [])),
-    ]
+    security = None
     if key_mgmt == "NONE":
         if any(k.startswith("wep_key") for k in fields):
             print("  network '%s': WEP is not supported, skipped" % ssid)
@@ -202,14 +206,89 @@ for block in re.findall(r"network\s*=\s*\{(.*?)\n\s*\}", wpa_text, re.S):
         if not psk:
             print("  network '%s': no password found, skipped" % ssid)
             continue
-        sections.append(("wifi-security", [("key-mgmt", "sae" if key_mgmt.strip() == "SAE" else "wpa-psk"),
-                                           ("psk", esc(psk))]))
+        security = ("sae" if key_mgmt.strip() == "SAE" else "wpa-psk", psk)
     else:
         print("  network '%s': %s is not supported, skipped" % (ssid, key_mgmt))
         continue
 
+    try:
+        priority = int(fields.get("priority", "0"))
+    except ValueError:
+        priority = 0
+    networks.append({"ssid": ssid, "hidden": fields.get("scan_ssid") == "1",
+                     "priority": priority, "security": security})
+
+# --- default networks from the static config --------------------------------
+# Combined the same way the application does it (mergeConfig in
+# utils/objectUtils.ts): config.static.json on top of the template, arrays
+# merged entry by entry. install.sh only creates config.static.json after
+# running this script, so on a fresh install the template is used as-is.
+def merge_config(template, config):
+    if config is None:
+        return template
+    if template is None:
+        return config
+    if isinstance(template, list):
+        if not isinstance(config, list):
+            config = []
+        return [merge_config(template[i] if i < len(template) else None,
+                             config[i] if i < len(config) else None)
+                for i in range(max(len(template), len(config)))]
+    if isinstance(template, dict):
+        if not isinstance(config, dict):
+            config = {}
+        return {key: merge_config(value, config.get(key)) for key, value in template.items()}
+    return config
+
+
+def load_json(name):
+    try:
+        with open(os.path.join(app_dir, name)) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return None
+    except ValueError as err:
+        print("  %s: can't read default networks (%s)" % (name, err))
+        return None
+
+
+merged = merge_config(load_json("config.static.template.json"), load_json("config.static.json")) or {}
+default_networks = (merged.get("wifi") or {}).get("defaultNetworks") or []
+
+ordered = []
+for entry in default_networks:
+    ssid = (entry or {}).get("ssid")
+    if not ssid or any(n["ssid"] == ssid for n in ordered):
+        continue
+    if ";" in ssid:
+        print("  default network '%s': unsupported SSID, skipped" % ssid)
+        continue
+    # A network that was also in wpa_supplicant.conf keeps the settings that
+    # worked on this unit, only its position comes from the static config.
+    existing = next((n for n in networks if n["ssid"] == ssid), None)
+    if existing:
+        networks.remove(existing)
+        ordered.append(existing)
+    else:
+        password = entry.get("password") or ""
+        # wpa-psk, not sae: the Pi's Wi-Fi can't join WPA2/WPA3 mixed networks with SAE.
+        ordered.append({"ssid": ssid, "hidden": False, "priority": 0,
+                        "security": ("wpa-psk", password) if password else None})
+ordered += sorted(networks, key=lambda n: -n["priority"])  # stable: file order on ties
+
+for i, network in enumerate(ordered):
+    ssid = network["ssid"]
+    sections = [
+        ("connection", [("id", esc(ssid)), ("uuid", str(uuid.uuid4())), ("type", "wifi"),
+                        ("autoconnect-priority", str(len(ordered) - i))]),
+        ("wifi", [("mode", "infrastructure"), ("ssid", esc(ssid))]
+                 + ([("hidden", "true")] if network["hidden"] else [])),
+    ]
+    if network["security"]:
+        key_mgmt, psk = network["security"]
+        sections.append(("wifi-security", [("key-mgmt", key_mgmt), ("psk", esc(psk))]))
     sections.append(ipv4_section(static.get("wlan0")))
-    sections.append(("ipv6", [("method", "auto")]))
+    sections.append(("ipv6", [("method", "disabled")]))
     write_connection(ssid, sections)
 EOF
 

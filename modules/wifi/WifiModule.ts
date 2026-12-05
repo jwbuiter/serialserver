@@ -21,6 +21,9 @@ const HOTSPOT_PREFIX = 24;
 const CAPTIVE_DNS_FILE = "/etc/NetworkManager/dnsmasq-shared.d/serialserver-captive.conf";
 const DEFAULT_HOTSPOT_PASSWORD = "serialserver";
 const RETRY_INTERVAL = 5 * 60 * 1000;
+// IPv6 is disabled on every profile this module creates (and on existing ones
+// at startup, see disableIpv6).
+const NO_IPV6 = ["ipv6.method", "disabled"];
 
 export interface IWifiNetwork {
   ssid: string;
@@ -116,9 +119,11 @@ function hotspotSSID(): string {
   return constants.name;
 }
 
+// An empty password gives an open hotspot.
 function hotspotPassword(): string {
   const password = constants.wifi.hotspotPassword;
-  if (password && password.length >= 8 && password.length <= 63) return password;
+  if (!password) return "";
+  if (password.length >= 8 && password.length <= 63) return password;
   console.error("wifi: hotspotPassword must be 8-63 characters, using default");
   return DEFAULT_HOTSPOT_PASSWORD;
 }
@@ -224,13 +229,14 @@ function validateIpConfig(config): IIpConfig {
 // nmcli settings for "con add" / "con modify".
 function ipConfigArgs(config: IIpConfig): string[] {
   if (config.method === "auto") {
-    return ["ipv4.method", "auto", "ipv4.addresses", "", "ipv4.gateway", "", "ipv4.dns", ""];
+    return ["ipv4.method", "auto", "ipv4.addresses", "", "ipv4.gateway", "", "ipv4.dns", "", ...NO_IPV6];
   }
   return [
     "ipv4.method", "manual",
     "ipv4.addresses", `${config.address}/${config.prefix}`,
     "ipv4.gateway", config.gateway,
     "ipv4.dns", config.dns.join(","),
+    ...NO_IPV6,
   ];
 }
 
@@ -447,7 +453,7 @@ export function setIpConfig(target: string, rawConfig): Promise<{ applied: boole
       profile = await findEthernetProfile(dev);
       if (!profile) {
         profile = "serialserver-" + dev;
-        await nmcli(["con", "add", "type", "ethernet", "ifname", dev, "con-name", profile]);
+        await nmcli(["con", "add", "type", "ethernet", "ifname", dev, "con-name", profile, ...NO_IPV6]);
       }
     }
 
@@ -525,32 +531,33 @@ async function startHotspotUnlocked() {
 
   console.log(`wifi: starting hotspot "${hotspotSSID()}" on ${HOTSPOT_IP}`);
 
-  // The profile is (re)written every time so changes to the SSID, password or
-  // address in the code/static config are always applied.
+  // The profile is recreated every time so changes to the SSID, password or
+  // address in the code/static config are always applied. (Modifying it
+  // can't remove the security settings when the password is cleared.)
+  const password = hotspotPassword();
   const settings = [
     // Never bring the hotspot up by itself at boot; the fallback logic decides that.
     "connection.autoconnect", "no",
-    "connection.interface-name", dev,
     "802-11-wireless.mode", "ap",
     "802-11-wireless.band", "bg",
-    "802-11-wireless.ssid", hotspotSSID(),
-    "802-11-wireless-security.key-mgmt", "wpa-psk",
-    "802-11-wireless-security.proto", "rsn",
-    "802-11-wireless-security.pairwise", "ccmp",
-    "802-11-wireless-security.group", "ccmp",
-    "802-11-wireless-security.psk", hotspotPassword(),
+    ...(password
+      ? [
+          "802-11-wireless-security.key-mgmt", "wpa-psk",
+          "802-11-wireless-security.proto", "rsn",
+          "802-11-wireless-security.pairwise", "ccmp",
+          "802-11-wireless-security.group", "ccmp",
+          "802-11-wireless-security.psk", password,
+        ]
+      : []),
     // "shared" makes NetworkManager run DHCP and DNS (dnsmasq) for the clients.
     "ipv4.method", "shared",
     "ipv4.addresses", `${HOTSPOT_IP}/${HOTSPOT_PREFIX}`,
-    "ipv6.method", "disabled",
+    ...NO_IPV6,
   ];
 
   const profiles = lines(await nmcli(["-t", "-f", "NAME", "con", "show"])).map((l) => splitTerse(l)[0]);
-  if (profiles.indexOf(HOTSPOT_CON) !== -1) {
-    await nmcli(["con", "modify", HOTSPOT_CON, ...settings]);
-  } else {
-    await nmcli(["con", "add", "type", "wifi", "ifname", dev, "con-name", HOTSPOT_CON, "ssid", hotspotSSID(), ...settings]);
-  }
+  if (profiles.indexOf(HOTSPOT_CON) !== -1) await nmcli(["con", "delete", "id", HOTSPOT_CON]);
+  await nmcli(["con", "add", "type", "wifi", "ifname", dev, "con-name", HOTSPOT_CON, "ssid", hotspotSSID(), ...settings]);
 
   await nmcli(["--wait", "30", "con", "up", "id", HOTSPOT_CON, "ifname", dev], 45000);
   hotspotActive = true;
@@ -619,22 +626,17 @@ export function connect(
           await sleep(4000);
         } catch (err) { } // rescan can be refused right after a mode switch
 
-        if (ipConfig && ipConfig.method === "manual") {
-          // "dev wifi connect" can't take IP settings, and on a network without
-          // DHCP it would time out, so the profile is created up front.
-          const args = ["con", "add", "type", "wifi", "ifname", dev, "con-name", ssid, "ssid", ssid];
-          if (password) args.push("wifi-sec.key-mgmt", keyMgmt(security), "wifi-sec.psk", password);
-          if (hidden) args.push("802-11-wireless.hidden", "yes");
-          args.push(...ipConfigArgs(ipConfig));
-          await nmcli(args);
-          await nmcli(["--wait", "45", "con", "up", "id", ssid, "ifname", dev], 60000);
-        } else {
-          const args = ["--wait", "45", "dev", "wifi", "connect", ssid];
-          if (password) args.push("password", password);
-          args.push("ifname", dev);
-          if (hidden) args.push("hidden", "yes");
-          await nmcli(args, 60000);
-        }
+        // The profile is created up front instead of with "dev wifi connect":
+        // - that command picks SAE (WPA3) on WPA2/WPA3 mixed networks, which
+        //   the Pi's brcmfmac Wi-Fi can't associate with, so we choose the
+        //   key management ourselves;
+        // - it can't take IP settings (static IP, IPv6 disabled).
+        const args = ["con", "add", "type", "wifi", "ifname", dev, "con-name", ssid, "ssid", ssid];
+        if (password) args.push("wifi-sec.key-mgmt", keyMgmt(security), "wifi-sec.psk", password);
+        if (hidden) args.push("802-11-wireless.hidden", "yes");
+        args.push(...(ipConfig ? ipConfigArgs(ipConfig) : NO_IPV6));
+        await nmcli(args);
+        await nmcli(["--wait", "45", "con", "up", "id", ssid, "ifname", dev], 60000);
       }
     } catch (err) {
       console.error(`wifi: connecting to "${ssid}" failed: ${err.message}`);
@@ -702,7 +704,7 @@ async function resetNetwork() {
     const eth = await findEthernetDevice();
     if (eth) {
       try {
-        await nmcli(["con", "add", "type", "ethernet", "ifname", eth, "con-name", "serialserver-" + eth]);
+        await nmcli(["con", "add", "type", "ethernet", "ifname", eth, "con-name", "serialserver-" + eth, ...NO_IPV6]);
       } catch (err) {
         console.error("wifi: adding Ethernet profile failed: " + err.message);
       }
@@ -716,7 +718,7 @@ async function resetNetwork() {
     for (let i = 0; i < networks.length; i++) {
       const { ssid, password } = networks[i];
       const args = ["con", "add", "type", "wifi", "ifname", dev, "con-name", ssid, "ssid", ssid];
-      args.push("connection.autoconnect-priority", String(networks.length - i));
+      args.push("connection.autoconnect-priority", String(networks.length - i), ...NO_IPV6);
       if (password) args.push("wifi-sec.key-mgmt", "wpa-psk", "wifi-sec.psk", password);
       try {
         await nmcli(args);
@@ -788,6 +790,25 @@ async function retrySavedNetworks() {
   }
 }
 
+// Disables IPv6 on all Wi-Fi and Ethernet profiles, including ones created
+// before this module did that (migration, older versions, by hand). Active
+// connections get the change applied right away.
+async function disableIpv6() {
+  const output = await nmcli(["-t", "-f", "UUID,TYPE,NAME,DEVICE", "con", "show"]);
+  for (const [uuid, type, name, dev] of lines(output).map(splitTerse)) {
+    if (type !== "802-11-wireless" && type !== "802-3-ethernet") continue;
+    try {
+      const method = (await nmcli(["-g", "ipv6.method", "con", "show", "uuid", uuid])).trim();
+      if (method === "disabled") continue;
+      await nmcli(["con", "modify", "uuid", uuid, ...NO_IPV6]);
+      console.log(`wifi: disabled IPv6 on "${name}"`);
+      if (dev) await nmcli(["dev", "reapply", dev]);
+    } catch (err) {
+      console.error(`wifi: disabling IPv6 on "${name}" failed: ${err.message}`);
+    }
+  }
+}
+
 // Started from server.ts like the other modules, when enabledModules.wifi is
 // set. The socket commands in Realtime.ts use the named exports above.
 function writeCaptiveDns() {
@@ -803,6 +824,7 @@ function writeCaptiveDns() {
 
 function WifiModule(config, store: IStore) {
   writeCaptiveDns();
+  exclusive(disableIpv6).catch((err) => console.error("wifi: disabling IPv6 failed: " + err.message));
 
   const delay = Math.max(10, constants.wifi.fallbackDelay || 60) * 1000;
   setTimeout(fallbackCheck, delay);

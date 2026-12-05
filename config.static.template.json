@@ -9,7 +9,7 @@
   "exposeShutdown": true,
   "exposeSettings": true,
   "wifi": {
-    "hotspotPassword": "serialserver",
+    "hotspotPassword": "",
     "fallbackDelay": 20,
     "defaultNetworks": [
       {
